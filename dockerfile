@@ -323,7 +323,7 @@ RUN if [ "$PYXIS_ENABLED" = "true" ]; then \
         curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | gpg --dearmor --yes -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg && \
         echo "deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://nvidia.github.io/libnvidia-container/stable/deb/amd64 /" > /etc/apt/sources.list.d/nvidia-container-toolkit.list && \
         apt-get update && \
-        apt-get install -y /pxstage/enroot.deb uidmap libbsd-dev patch squashfuse fuse-overlayfs pigz libnvidia-container-tools && \
+        apt-get install -y /pxstage/enroot.deb uidmap libcap2-bin libbsd-dev patch squashfuse fuse-overlayfs pigz libnvidia-container-tools && \
         rm -f /etc/apt/sources.list.d/nvidia-container-toolkit.list && \
         mkdir -p /tmp/enroot-src && \
         tar -xf /pxstage/enroot-src.tar.gz -C /tmp/enroot-src --strip-components=1 && \
@@ -332,9 +332,12 @@ RUN if [ "$PYXIS_ENABLED" = "true" ]; then \
             -o /tmp/enroot-switchroot /tmp/enroot-src/bin/enroot-switchroot.c \
             -I/tmp/enroot-src/bin -lbsd && \
         install -m 755 /tmp/enroot-switchroot /usr/bin/enroot-switchroot && \
-        install -d -m 755 /etc/enroot/hooks.d && \
+        setcap cap_sys_admin+pe /usr/bin/enroot-mksquashovlfs && \
+        setcap cap_sys_admin,cap_mknod+pe /usr/bin/enroot-aufs2ovlfs && \
+        install -d -m 755 /etc/enroot/hooks.d /etc/enroot/mounts.d && \
         install -m 755 /tmp/97-nvidia-preload-fix.sh /etc/enroot/hooks.d/97-nvidia-preload-fix.sh && \
-        apt-mark manual libbsd0 libnvidia-container-tools && \
+        printf '/etc/slurm /etc/slurm none x-create=dir,bind,ro,nosuid,nodev,private,nofail,silent\n/run/munge /run/munge none x-create=dir,bind,ro,nosuid,nodev,private,nofail,silent\n' > /etc/enroot/mounts.d/30-slurm.fstab && \
+        apt-mark manual libbsd0 libcap2-bin libnvidia-container-tools && \
         apt-get purge -y libbsd-dev patch && \
         printf 'd /run/enroot 1777 root root -\n' > /etc/tmpfiles.d/enroot.conf && \
         mkdir -p /etc/sysctl.d && \
