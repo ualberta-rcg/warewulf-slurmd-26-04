@@ -423,6 +423,9 @@ RUN apt-mark manual libvulkan1 mesa-vulkan-drivers libglvnd0 cvmfs cvmfs-fuse3 s
         /usr/share/locale \
         /usr/share/locale-langpack \
         /usr/share/info \
+        /usr/src/* \
+        /lib/modules/*/build \
+        /boot/initrd.img-* \
         /NVIDI* \
         /root/.cache \
         /root/.wget-hsts \
