@@ -36,13 +36,16 @@ RUN groupadd -g 2000 wwgroup && \
 # --- 4. Create slurmrest user for REST API (UID 971) ---
 RUN groupadd -g 971 slurmrest && useradd -u 971 -g 971 -m -s /bin/false slurmrest
 
-# --- 5. Create distributive.network user (UID 2001) ---
+# --- 5. Create distributive.network & CVMFS system accounts ---
 RUN groupadd -g 2001 distgroup && \
-    useradd -u 2001 -m -d /local/home/dist -g distgroup -s /bin/bash dist
+    useradd -u 2001 -m -d /local/home/dist -g distgroup -s /bin/bash dist && \
+    groupadd -g 126 cvmfs && \
+    useradd -r -u 121 -g cvmfs -d /var/lib/cvmfs -s /usr/sbin/nologin -c "CernVM File System" cvmfs
 
-# --- 5. Install Core Tools, Debugging, and Dependencies ---
+# --- 5. Install Core Tools, Alliance CVMFS/SSSD/Monitoring Daemons, and Dependencies ---
 RUN apt-get update && apt-get install -y \
     sudo \
+    locales \
     openssh-server \
     openssh-client \
     net-tools \
@@ -56,8 +59,13 @@ RUN apt-get update && apt-get install -y \
     curl \
     wget \
     vim \
+    nano \
+    tmux \
+    tree \
     less \
     htop \
+    iftop \
+    iotop \
     sysstat \
     cron \
     cpio \
@@ -87,25 +95,42 @@ RUN apt-get update && apt-get install -y \
     jq \
     git \
     iputils-ping \
+    dnsutils \
+    traceroute \
     lsb-release \
     bash-completion \
     bpfcc-tools \
     cgroup-tools \
     auditd \
+    apparmor-utils \
     apt-transport-https \
     software-properties-common \
     gnupg-agent \
     ignition \
     gdisk \
-    initramfs-tools \
     xfsprogs \
     rsyslog \
     logrotate \
     systemd-journal-remote \
     ca-certificates \
     openmpi-bin \
+    libopenmpi40 \
+    libnccl2 \
     kmod \
     numactl \
+    hwloc \
+    rdma-core \
+    pdsh \
+    python3-venv \
+    python3-psutil \
+    python3-prometheus-client \
+    prometheus-node-exporter \
+    sssd \
+    sssd-tools \
+    libnss-sss \
+    libpam-sss \
+    tigervnc-standalone-server \
+    websockify \
     apt-utils \
     netbase \
     cmake \
@@ -138,6 +163,12 @@ RUN apt-get update && apt-get install -y \
     lua5.3 \
     dkms \
     munge && \
+    locale-gen en_US.UTF-8 && \
+    update-locale LANG=C.UTF-8 && \
+    echo "deb [trusted=yes] http://cvmrepo.s3.cern.ch/cvmrepo/apt resolute-prod main" > /etc/apt/sources.list.d/cernvm.list && \
+    apt-get update && \
+    apt-get install -y cvmfs cvmfs-fuse3 && \
+    rm -f /etc/apt/sources.list.d/cernvm.list && \
     if [ "$KERNEL_INSTALL_ENABLED" = "true" ]; then \
         RESOLVED_KERNEL_VERSION=$(apt-cache search "^linux-image-${KERNEL_VERSION}" | \
             awk -v prefix="linux-image-${KERNEL_VERSION}" 'index($1, prefix) == 1 && $1 ~ /-generic$/ { sub(/^linux-image-/, "", $1); print $1 }' | \
@@ -284,12 +315,16 @@ RUN apt-get update && apt-get install -y /slurm-debs/*.deb
 # unprivileged userns sysctls required for rootless Enroot containers.
 ARG PYXIS_ENABLED="false"
 COPY pxstage/ /pxstage/
-COPY enroot-switchroot-rootfs.patch /tmp/
+COPY enroot-switchroot-rootfs.patch 97-nvidia-preload-fix.sh /tmp/
 RUN if [ "$PYXIS_ENABLED" = "true" ]; then \
         make -C /pxstage/pyxis && \
         install -d -m 755 /usr/lib/x86_64-linux-gnu/slurm && \
         install -m 644 /pxstage/pyxis/spank_pyxis.so /usr/lib/x86_64-linux-gnu/slurm/ && \
-        apt-get install -y /pxstage/enroot.deb uidmap libbsd-dev patch squashfuse fuse-overlayfs pigz && \
+        curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | gpg --dearmor --yes -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg && \
+        echo "deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://nvidia.github.io/libnvidia-container/stable/deb/amd64 /" > /etc/apt/sources.list.d/nvidia-container-toolkit.list && \
+        apt-get update && \
+        apt-get install -y /pxstage/enroot.deb uidmap libbsd-dev patch squashfuse fuse-overlayfs pigz libnvidia-container-tools && \
+        rm -f /etc/apt/sources.list.d/nvidia-container-toolkit.list && \
         mkdir -p /tmp/enroot-src && \
         tar -xf /pxstage/enroot-src.tar.gz -C /tmp/enroot-src --strip-components=1 && \
         patch -d /tmp/enroot-src -p1 < /tmp/enroot-switchroot-rootfs.patch && \
@@ -297,13 +332,26 @@ RUN if [ "$PYXIS_ENABLED" = "true" ]; then \
             -o /tmp/enroot-switchroot /tmp/enroot-src/bin/enroot-switchroot.c \
             -I/tmp/enroot-src/bin -lbsd && \
         install -m 755 /tmp/enroot-switchroot /usr/bin/enroot-switchroot && \
-        apt-mark manual libbsd0 && \
+        install -d -m 755 /etc/enroot/hooks.d && \
+        install -m 755 /tmp/97-nvidia-preload-fix.sh /etc/enroot/hooks.d/97-nvidia-preload-fix.sh && \
+        apt-mark manual libbsd0 libnvidia-container-tools && \
         apt-get purge -y libbsd-dev patch && \
         printf 'd /run/enroot 1777 root root -\n' > /etc/tmpfiles.d/enroot.conf && \
         mkdir -p /etc/sysctl.d && \
         printf 'kernel.apparmor_restrict_unprivileged_userns = 0\nuser.max_user_namespaces = 65536\n' > /etc/sysctl.d/90-enroot-userns.conf; \
     fi && \
-    rm -rf /pxstage /tmp/enroot-src /tmp/enroot-switchroot /tmp/enroot-switchroot-rootfs.patch
+    rm -rf /pxstage /tmp/enroot-src /tmp/enroot-switchroot /tmp/enroot-switchroot-rootfs.patch /tmp/97-nvidia-preload-fix.sh
+
+# --- 9c. Post-Quantum SSH Cryptography & Slurmd Runtime Directories ---
+RUN mkdir -p /etc/ssh/sshd_config.d /etc/tmpfiles.d && \
+    printf '%s\n' \
+        '# Post-Quantum Hybrid KEX & Modern AEAD Cryptography (OpenSSH 10.2+)' \
+        'KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521' \
+        'Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr' \
+        'MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,umac-128-etm@openssh.com' \
+        > /etc/ssh/sshd_config.d/05-pqc.conf && \
+    chmod 0644 /etc/ssh/sshd_config.d/05-pqc.conf && \
+    printf 'd /var/spool/slurmd 0755 root root -\n' > /etc/tmpfiles.d/slurmd.conf
 
 # --- 10. Configure Autologin based on DISABLE_AUTOLOGIN ---
 RUN if [ "$DISABLE_AUTOLOGIN" != "true" ]; then \
@@ -339,13 +387,13 @@ RUN if [ "$KERNEL_INSTALL_ENABLED" = "true" ]; then \
     fi
 	
 # --- 13. Final Cleanup ---
-RUN apt-mark manual libvulkan1 mesa-vulkan-drivers libglvnd0 && \
+RUN apt-mark manual libvulkan1 mesa-vulkan-drivers libglvnd0 cvmfs cvmfs-fuse3 sssd sssd-tools uuid-dev && \
     apt-get purge -y \
         mesa-common-dev xserver-xorg-dev xorg-dev \
         libx*dev libgl*dev libegl*dev libgles*dev \
         libx11-dev libxext-dev libxft-dev \
         build-essential dkms gcc make pkg-config \
-        libfreetype-dev libpng-dev uuid-dev libexpat1-dev \
+        libfreetype-dev libpng-dev libexpat1-dev \
         openscap-common \
         python-babel-localedata \
         humanity-icon-theme \
@@ -407,7 +455,17 @@ RUN systemctl unmask \
     systemd-logind.service \
     ssh.service \
     rsyslog.service \
-    auditd.service
+    auditd.service && \
+    systemctl mask \
+    sackd.service \
+    networking.service \
+    ifup@.service \
+    sssd-nss.socket \
+    sssd-pam.socket \
+    sssd-pam-priv.socket \
+    sssd-autofs.socket \
+    sssd-sudo.socket \
+    sssd-ssh.socket
 
 # --- 14. Systemd-compatible boot (Warewulf) ---
 #STOPSIGNAL SIGRTMIN+3

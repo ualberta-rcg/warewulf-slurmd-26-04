@@ -31,6 +31,7 @@ on:
     paths:
       - 'dockerfile'
       - 'enroot-switchroot-rootfs.patch'
+      - '97-nvidia-preload-fix.sh'
       - '.github/workflows/test-px-enroot.yml'
 
 jobs:
@@ -222,10 +223,17 @@ jobs:
           docker run --rm ww-slurmd-2604:px-er-dryrun bash -euc '
             ls -la /usr/lib/x86_64-linux-gnu/slurm/spank_pyxis.so
             enroot version
-            command -v enroot-switchroot squashfuse fuse-overlayfs pigz mksquashfs parallel cpio newuidmap
+            nvidia-container-cli --version
+            command -v enroot-switchroot nvidia-container-cli squashfuse fuse-overlayfs pigz mksquashfs parallel cpio newuidmap cvmfs2 sssd
             ! ldd /usr/bin/enroot-switchroot | grep -q "not found"
+            test -x /etc/enroot/hooks.d/97-nvidia-preload-fix.sh
             test -s /etc/tmpfiles.d/enroot.conf
+            test -s /etc/tmpfiles.d/slurmd.conf
             test -s /etc/sysctl.d/90-enroot-userns.conf
+            test -s /etc/ssh/sshd_config.d/05-pqc.conf
+            locale -a | grep -qi "en_us\.utf8"
+            mkdir -p /run/sshd && /usr/sbin/sshd -t
+            /usr/sbin/sshd -T | grep -i "^kexalgorithms " | grep -q "mlkem768x25519-sha256"
             mkdir -p /etc/slurm/plugstack.d
             echo "required /usr/lib/x86_64-linux-gnu/slurm/spank_pyxis.so" > /etc/slurm/plugstack.d/pyxis.conf
             echo "include /etc/slurm/plugstack.d/*" > /etc/slurm/plugstack.conf
