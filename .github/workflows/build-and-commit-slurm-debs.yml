@@ -45,15 +45,13 @@ jobs:
             VERSION="$VERSION_OVERRIDE"
           else
             echo "🔍 No version override set. Detecting latest stable version..."
-            
-            # Fetch all tags from the SchedMD/slurm repo
-            TAGS=$(curl -s https://api.github.com/repos/SchedMD/slurm/tags | jq -r '.[].name')
 
-            # Filter for stable release tags (e.g., slurm-23-11-7-1) and get the latest
-            LATEST_TAG=$(echo "$TAGS" \
-            | grep -E '^slurm-[0-9]+-[0-9]+-[0-9]+-[0-9]+$' \
-            | sort -V \
-            | tail -n1)
+            # Fetch stable release tags via git smart-HTTP (no API rate limits)
+            LATEST_TAG=$(git ls-remote --tags https://github.com/SchedMD/slurm.git 'slurm-*' \
+              | awk -F/ '{print $NF}' \
+              | grep -E '^slurm-[0-9]+-[0-9]+-[0-9]+-[0-9]+$' \
+              | sort -V \
+              | tail -n1)
 
             if [ -z "$LATEST_TAG" ]; then
               echo "❌ Could not determine the latest Slurm tag."

@@ -60,6 +60,7 @@ RUN apt-get update && apt-get install -y \
     htop \
     sysstat \
     cron \
+    cpio \
     ipmitool \
     smartmontools \
     lm-sensors \
@@ -168,7 +169,8 @@ RUN apt-get update && apt-get install -y \
       systemd-timesyncd.service
 
 # --- 5. Fetch and Apply SCAP Security Guide Remediation ---
-RUN export SSG_VERSION=$(curl -s https://api.github.com/repos/ComplianceAsCode/content/releases/latest | grep -oP '"tag_name": "\K[^"]+' || echo "0.1.66") && \
+RUN SSG_VERSION=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/ComplianceAsCode/content/releases/latest | sed -E 's|.*/tag/||' || true) && \
+    if [ -z "$SSG_VERSION" ] || echo "$SSG_VERSION" | grep -q '/'; then SSG_VERSION="v0.1.83"; fi && \
     echo "🔄 Using SCAP Security Guide version: $SSG_VERSION" && \
     SSG_VERSION_NO_V=$(echo "$SSG_VERSION" | sed 's/^v//') && \
     wget -O /ssg.zip "https://github.com/ComplianceAsCode/content/releases/download/${SSG_VERSION}/scap-security-guide-${SSG_VERSION_NO_V}.zip" && \
@@ -194,6 +196,9 @@ RUN rm -rf /usr/share/xml/scap/ssg/content && \
     apt-get autoremove -y 
 
 # --- 8. Install NVIDIA Driver if enabled (requires kernel installation) ---
+# proprietary: required for pre-Turing GPUs (Pascal GTX1080 = Eureka fleet);
+# open kernel modules support Turing+ only.
+ARG NVIDIA_MODULE_TYPE="proprietary"
 RUN if [ "$NVIDIA_INSTALL_ENABLED" = "true" ] && [ "$KERNEL_INSTALL_ENABLED" = "true" ]; then \
         RESOLVED_KERNEL_VERSION=$(cat /etc/warewulf-kernel-version) && \
         apt-get update && apt-get install -y \
@@ -218,7 +223,7 @@ RUN if [ "$NVIDIA_INSTALL_ENABLED" = "true" ] && [ "$KERNEL_INSTALL_ENABLED" = "
                           --no-nouveau-check \
                           --no-systemd \
                           --no-check-for-alternate-installs \
-                          --kernel-module-type=open \
+                          --kernel-module-type=${NVIDIA_MODULE_TYPE:-proprietary} \
                           --kernel-name=${RESOLVED_KERNEL_VERSION} \
                           --kernel-source-path=/lib/modules/${RESOLVED_KERNEL_VERSION}/build \
                           --x-prefix=/usr \
@@ -266,7 +271,39 @@ RUN mkdir -p /slurm-debs && \
     rm -rf /slurm-debs && \
     mv /tmp/keep-debs /slurm-debs
 
-RUN apt-get install -y /slurm-debs/*.deb
+RUN apt-get update && apt-get install -y /slurm-debs/*.deb
+
+# --- 9b. Optional Pyxis/Enroot Container Stack (PYXIS_ENABLED=true) ---
+# Staged by the workflow: pyxis/ (source at resolved ref), enroot.deb, and
+# enroot-src.tar.gz. Installs spank_pyxis.so (compiled against the staged
+# slurm-smd-dev u2604 DEB so ABI always matches), enroot runtime, uidmap,
+# squashfuse + fuse-overlayfs (direct RO .sqsh FUSE start for pyxis
+# use_squashfuse=true), patched enroot-switchroot (MS_MOVE+chroot fallback for
+# diskless initramfs rootfs, NVIDIA/enroot#200, compiled with official
+# -DALLOW_SPECULATION -DINHERIT_FDS), /run/enroot 1777 tmpfiles, and Ubuntu
+# unprivileged userns sysctls required for rootless Enroot containers.
+ARG PYXIS_ENABLED="false"
+COPY pxstage/ /pxstage/
+COPY enroot-switchroot-rootfs.patch /tmp/
+RUN if [ "$PYXIS_ENABLED" = "true" ]; then \
+        make -C /pxstage/pyxis && \
+        install -d -m 755 /usr/lib/x86_64-linux-gnu/slurm && \
+        install -m 644 /pxstage/pyxis/spank_pyxis.so /usr/lib/x86_64-linux-gnu/slurm/ && \
+        apt-get install -y /pxstage/enroot.deb uidmap libbsd-dev patch squashfuse fuse-overlayfs pigz && \
+        mkdir -p /tmp/enroot-src && \
+        tar -xf /pxstage/enroot-src.tar.gz -C /tmp/enroot-src --strip-components=1 && \
+        patch -d /tmp/enroot-src -p1 < /tmp/enroot-switchroot-rootfs.patch && \
+        gcc -std=c99 -O2 -DALLOW_SPECULATION -DINHERIT_FDS \
+            -o /tmp/enroot-switchroot /tmp/enroot-src/bin/enroot-switchroot.c \
+            -I/tmp/enroot-src/bin -lbsd && \
+        install -m 755 /tmp/enroot-switchroot /usr/bin/enroot-switchroot && \
+        apt-mark manual libbsd0 && \
+        apt-get purge -y libbsd-dev patch && \
+        printf 'd /run/enroot 1777 root root -\n' > /etc/tmpfiles.d/enroot.conf && \
+        mkdir -p /etc/sysctl.d && \
+        printf 'kernel.apparmor_restrict_unprivileged_userns = 0\nuser.max_user_namespaces = 65536\n' > /etc/sysctl.d/90-enroot-userns.conf; \
+    fi && \
+    rm -rf /pxstage /tmp/enroot-src /tmp/enroot-switchroot /tmp/enroot-switchroot-rootfs.patch
 
 # --- 10. Configure Autologin based on DISABLE_AUTOLOGIN ---
 RUN if [ "$DISABLE_AUTOLOGIN" != "true" ]; then \

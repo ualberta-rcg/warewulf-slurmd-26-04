@@ -1,0 +1,234 @@
+# =============================================================================
+# Pyxis + Enroot Stack Test (Ubuntu 26.04 node image)
+# =============================================================================
+# Proves the container stack pieces work with the DEBs committed in
+# slurm-debs/ (u2604) before any -px-er image is published:
+#   Job 1: build spank_pyxis.so inside ubuntu:26.04 against the repo's own
+#          slurm-smd-dev DEB and assert `srun --help` registers --container-*.
+#   Job 2: install the latest enroot .deb + squashfuse + fuse-overlayfs inside
+#          ubuntu:26.04 and assert the binaries execute.
+#   Job 3: dry-run the conditional Dockerfile stage (build only, no push,
+#          kernel/NVIDIA off for speed) and verify spank_pyxis.so, enroot,
+#          patched enroot-switchroot linkage, squashfuse, and fuse-overlayfs.
+# =============================================================================
+name: Test Pyxis+Enroot Stack
+
+on:
+  workflow_dispatch:
+    inputs:
+      PYXIS_REF:
+        description: 'Optional: pyxis tag/branch/commit (e.g. v0.24.0). Leave empty for latest release.'
+        required: false
+        default: ''
+      ENROOT_VERSION:
+        description: 'Optional: enroot release tag (e.g. v4.2.1). Leave empty for latest.'
+        required: false
+        default: ''
+  push:
+    branches:
+      - main
+      - latest
+    paths:
+      - 'dockerfile'
+      - 'enroot-switchroot-rootfs.patch'
+      - '.github/workflows/test-px-enroot.yml'
+
+jobs:
+  plugin-test:
+    name: 🧪 Build & Load Plugin (Ubuntu 26.04)
+    runs-on: ubuntu-24.04
+    container: ubuntu:26.04
+    steps:
+      - name: 🧰 Bootstrap Ubuntu 26.04 Container
+        run: |
+          set -e
+          apt-get update
+          apt-get install -y ca-certificates curl git build-essential
+
+      - name: 🛠️ Checkout Repository
+        uses: actions/checkout@v6
+
+      - name: 🎯 Resolve Pyxis Ref
+        id: pyxisref
+        run: |
+          set -e
+          if [ -n "${{ github.event.inputs.PYXIS_REF }}" ]; then
+            REF="${{ github.event.inputs.PYXIS_REF }}"
+            echo "✅ Using manual pyxis ref: $REF"
+          else
+            REF=$(git ls-remote --tags https://github.com/NVIDIA/pyxis 'v*' \
+              | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)
+            [ -z "$REF" ] && { echo "❌ Could not determine latest pyxis tag."; exit 1; }
+            echo "🔬 Detected latest pyxis release: $REF"
+          fi
+          echo "ref=$REF" >> $GITHUB_OUTPUT
+
+      - name: 📥 Clone Pyxis
+        run: |
+          set -e
+          git clone --depth 1 --branch "${{ steps.pyxisref.outputs.ref }}" \
+            https://github.com/NVIDIA/pyxis /tmp/pyxis
+
+      - name: 📦 Install Slurm DEBs (from repo)
+        run: |
+          set -e
+          DEB_VERSION=$(find slurm-debs -maxdepth 1 -name 'slurm-smd_*_amd64_u2604.deb' \
+            | sed -E 's/.*slurm-smd_([0-9]+\.[0-9]+\.[0-9]+-[0-9]+)_amd64_u2604\.deb/\1/' \
+            | sort -V | tail -n1)
+          [ -z "$DEB_VERSION" ] && { echo "::error::No u2604 DEBs found"; exit 1; }
+          echo "Testing against Slurm $DEB_VERSION (u2604)"
+          apt-get install -y \
+            "./slurm-debs/slurm-smd_${DEB_VERSION}_amd64_u2604.deb" \
+            "./slurm-debs/slurm-smd-client_${DEB_VERSION}_amd64_u2604.deb" \
+            "./slurm-debs/slurm-smd-dev_${DEB_VERSION}_amd64_u2604.deb"
+
+      - name: 🔨 Build & Install Plugin
+        run: |
+          set -e
+          set -o pipefail
+          if [ ! -f /usr/include/slurm/spank.h ]; then
+            echo "::error::spank.h missing — slurm-smd-dev did not install"
+            dpkg -l | grep slurm-smd || true
+            exit 1
+          fi
+          make -C /tmp/pyxis 2>&1 | tee /tmp/pyxis-build.log || {
+            echo "::error::pyxis build failed: $(tail -n8 /tmp/pyxis-build.log | tr '\n' ' ' | cut -c1-500)"
+            exit 1
+          }
+          install -d -m 755 /usr/lib/x86_64-linux-gnu/slurm
+          install -m 644 /tmp/pyxis/spank_pyxis.so /usr/lib/x86_64-linux-gnu/slurm/
+
+      - name: 🧪 srun Plugin Load Test
+        run: |
+          set -e
+          mkdir -p /etc/slurm/plugstack.d
+          echo "required /usr/lib/x86_64-linux-gnu/slurm/spank_pyxis.so" \
+            > /etc/slurm/plugstack.d/pyxis.conf
+          echo "include /etc/slurm/plugstack.d/*" > /etc/slurm/plugstack.conf
+          cat > /etc/slurm/slurm.conf <<EOF
+          ClusterName=pxtest
+          SlurmctldHost=localhost(127.0.0.1)
+          PlugStackConfig=/etc/slurm/plugstack.conf
+          EOF
+          COUNT=$(srun --help 2>&1 | grep -c -- '--container' || true)
+          echo "srun registered $COUNT --container-* options"
+          [ "$COUNT" -ge 1 ] || { echo "::error::pyxis options not registered"; exit 1; }
+          echo "✅ spank_pyxis.so loads and registers with srun"
+
+  enroot-test:
+    name: 🧪 Enroot Install & Run (Ubuntu 26.04)
+    runs-on: ubuntu-24.04
+    container: ubuntu:26.04
+    steps:
+      - name: 🧰 Bootstrap Ubuntu 26.04 Container
+        run: |
+          set -e
+          apt-get update
+          apt-get install -y ca-certificates curl jq
+
+      - name: 🎯 Resolve Enroot Release
+        id: enrootver
+        run: |
+          set -e
+          if [ -n "${{ github.event.inputs.ENROOT_VERSION }}" ]; then
+            TAG="${{ github.event.inputs.ENROOT_VERSION }}"
+          else
+            TAG=$(curl -sI https://github.com/NVIDIA/enroot/releases/latest \
+              | tr -d '\r' | grep -i '^location:' | sed -E 's|.*tag/(v[0-9.]+).*|\1|')
+          fi
+          [ -z "$TAG" ] && { echo "::error::Could not resolve enroot release"; exit 1; }
+          VER=${TAG#v}
+          URL="https://github.com/NVIDIA/enroot/releases/download/$TAG/enroot_${VER}-1_amd64.deb"
+          if ! curl -sfIL -o /dev/null "$URL"; then
+            echo "predicted asset name missed; falling back to API"
+            URL=$(curl -s "https://api.github.com/repos/NVIDIA/enroot/releases/tags/$TAG" \
+              | jq -r '.assets[] | select(.name | test("^enroot_[0-9].*_amd64\\.deb$")) | .browser_download_url' | head -n1)
+          fi
+          [ -z "$URL" ] || [ "$URL" = "null" ] && { echo "::error::No enroot amd64.deb asset for $TAG"; exit 1; }
+          echo "tag=$TAG" >> $GITHUB_OUTPUT
+          echo "url=$URL" >> $GITHUB_OUTPUT
+
+      - name: 📦 Install Enroot + FUSE/uidmap Stack
+        run: |
+          set -e
+          curl -sfL -o /tmp/enroot.deb "${{ steps.enrootver.outputs.url }}"
+          apt-get install -y /tmp/enroot.deb uidmap squashfuse fuse-overlayfs pigz
+
+      - name: 🧪 Enroot & FUSE Binaries Run
+        run: |
+          set -e
+          enroot version
+          squashfuse --version 2>&1 || squashfuse --help 2>&1 | head -n 2
+          fuse-overlayfs --version
+          echo "✅ enroot (${{ steps.enrootver.outputs.tag }}), squashfuse, and fuse-overlayfs execute on Ubuntu 26.04"
+
+  docker-dryrun:
+    name: 🐳 Dry-run -px-er Image Build
+    runs-on: ubuntu-24.04
+    needs: [plugin-test, enroot-test]
+    steps:
+      - name: 🛠️ Checkout Repository
+        uses: actions/checkout@v6
+
+      - name: 🎯 Resolve Versions
+        id: vers
+        run: |
+          set -e
+          REF="${{ github.event.inputs.PYXIS_REF }}"
+          [ -z "$REF" ] && REF=$(git ls-remote --tags https://github.com/NVIDIA/pyxis 'v*' \
+            | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)
+          TAG="${{ github.event.inputs.ENROOT_VERSION }}"
+          [ -z "$TAG" ] && TAG=$(curl -sI https://github.com/NVIDIA/enroot/releases/latest \
+            | tr -d '\r' | grep -i '^location:' | sed -E 's|.*tag/(v[0-9.]+).*|\1|')
+          VER=${TAG#v}
+          URL="https://github.com/NVIDIA/enroot/releases/download/$TAG/enroot_${VER}-1_amd64.deb"
+          curl -sfIL -o /dev/null "$URL" || URL=$(curl -s "https://api.github.com/repos/NVIDIA/enroot/releases/tags/$TAG" \
+            | jq -r '.assets[] | select(.name | test("^enroot_[0-9].*_amd64\\.deb$")) | .browser_download_url' | head -n1)
+          { [ -z "$REF" ] || [ -z "$TAG" ] || [ -z "$URL" ] || [ "$URL" = "null" ]; } && { echo "::error::version resolution failed"; exit 1; }
+          echo "pyxisref=$REF" >> $GITHUB_OUTPUT
+          echo "enroottag=$TAG" >> $GITHUB_OUTPUT
+          echo "enrooturl=$URL" >> $GITHUB_OUTPUT
+
+      - name: 📦 Stage pxstage
+        run: |
+          set -e
+          mkdir -p pxstage
+          git clone --depth 1 --branch "${{ steps.vers.outputs.pyxisref }}" \
+            https://github.com/NVIDIA/pyxis ./pxstage/pyxis
+          rm -rf ./pxstage/pyxis/.git
+          curl -sfL -o ./pxstage/enroot.deb "${{ steps.vers.outputs.enrooturl }}"
+          curl -sfL -o ./pxstage/enroot-src.tar.gz \
+            "https://github.com/NVIDIA/enroot/archive/refs/tags/${{ steps.vers.outputs.enroottag }}.tar.gz"
+          tar -tzf ./pxstage/enroot-src.tar.gz >/dev/null
+          ls -la ./pxstage/
+
+      - name: 🐳 Build -px-er Image (no push, no kernel/NVIDIA)
+        run: |
+          set -o pipefail
+          SLURM_VERSION=$(ls slurm-debs/slurm-smd_*_amd64_u2604.deb \
+            | sed -E 's/.*slurm-smd_([0-9.]+-[0-9]+)_amd64_u2604\.deb/\1/' \
+            | sort -V | tail -n1 | tr '.' '-')
+          docker build \
+            --build-arg PYXIS_ENABLED=true \
+            --build-arg SLURM_VERSION=${SLURM_VERSION} \
+            --build-arg KERNEL_INSTALL_ENABLED=false \
+            --build-arg NVIDIA_INSTALL_ENABLED=false \
+            --build-arg FIRSTBOOT_ENABLED=true \
+            --build-arg DISABLE_AUTOLOGIN=false \
+            -t ww-slurmd-2604:px-er-dryrun . 2>&1 | tee /tmp/px-build.log || {
+            echo "::error::-px-er build failed: $(grep -vE '^ #[0-9]+ \[|^ *[0-9]+ \||^>>>|^ ---$' /tmp/px-build.log | tail -n12 | tr '\n' ' ' | cut -c1-900)"
+            exit 1
+          }
+          docker run --rm ww-slurmd-2604:px-er-dryrun bash -euc '
+            ls -la /usr/lib/x86_64-linux-gnu/slurm/spank_pyxis.so
+            enroot version
+            command -v enroot-switchroot squashfuse fuse-overlayfs pigz mksquashfs parallel cpio newuidmap
+            ! ldd /usr/bin/enroot-switchroot | grep -q "not found"
+            test -s /etc/tmpfiles.d/enroot.conf
+            test -s /etc/sysctl.d/90-enroot-userns.conf
+            mkdir -p /etc/slurm/plugstack.d
+            echo "required /usr/lib/x86_64-linux-gnu/slurm/spank_pyxis.so" > /etc/slurm/plugstack.d/pyxis.conf
+            echo "include /etc/slurm/plugstack.d/*" > /etc/slurm/plugstack.conf
+            printf "ClusterName=pxtest\nSlurmctldHost=localhost(127.0.0.1)\nPlugStackConfig=/etc/slurm/plugstack.conf\n" > /etc/slurm/slurm.conf
+            [ "$(srun --help 2>&1 | grep -c -- --container || true)" -ge 1 ]
+          '

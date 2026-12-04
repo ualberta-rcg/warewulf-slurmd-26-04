@@ -4,10 +4,13 @@ on:
   push:
     branches:
       - latest
+      - main
+    tags:
+      - 'px-*'
   workflow_dispatch:
     inputs:
       SLURM_VERSION_OVERRIDE:
-        description: 'Specific Slurm version (e.g., 24-11-5-1). Use "0" for latest.'
+        description: 'Specific Slurm version (e.g., 26-05-4-1). Use "0" for latest.'
         required: false
         default: '0'
       KERNEL_VERSION_OVERRIDE:
@@ -31,9 +34,17 @@ on:
           - '0' # False
         default: '1'
       NVIDIA_DRIVER_VERSION_OVERRIDE:
-        description: 'Specific NVIDIA driver version (e.g., 550.90.07). Use "0" for latest.'
+        description: 'Specific NVIDIA driver version (e.g., 580.196.11). Use "0" for latest.'
         required: false
         default: '0'
+      NVIDIA_MODULE_TYPE:
+        description: 'NVIDIA kernel module type (proprietary for Pascal/pre-Turing; open for Turing+).'
+        required: false
+        type: choice
+        options:
+          - 'proprietary'
+          - 'open'
+        default: 'proprietary'
       FIRSTBOOT_ENABLED:
         description: 'Enable firstboot Ansible service (1=Yes, 0=No).'
         required: true
@@ -42,6 +53,22 @@ on:
           - '1' # True
           - '0' # False
         default: '1'
+      PYXIS_ENABLED:
+        description: 'Enable pyxis+enroot container stack (SPANK plugin, enroot, uidmap, squashfuse).'
+        required: true
+        type: choice
+        options:
+          - '1' # True
+          - '0' # False
+        default: '0'
+      PYXIS_REF:
+        description: 'Optional: pyxis tag/branch/commit (e.g. v0.24.0). Use "0" for latest release.'
+        required: false
+        default: '0'
+      ENROOT_VERSION:
+        description: 'Optional: enroot release tag (e.g. v4.2.1). Use "0" for latest.'
+        required: false
+        default: '0'
   schedule:
     - cron: '0 3 * * 1' # Every Monday at 3:00 AM UTC
 
@@ -63,10 +90,10 @@ jobs:
           # Pass ALL potential inputs and variables into the script's environment
           INPUT_SLURM_VERSION: ${{ github.event.inputs.SLURM_VERSION_OVERRIDE }}
           VAR_SLURM_VERSION: ${{ vars.SLURM_VERSION_OVERRIDE }}
-          
+
           INPUT_KERNEL_VERSION: ${{ github.event.inputs.KERNEL_VERSION_OVERRIDE }}
           VAR_KERNEL_VERSION: ${{ vars.KERNEL_VERSION_OVERRIDE }}
-          
+
           INPUT_DISABLE_AUTOLOGIN: ${{ github.event.inputs.DISABLE_AUTOLOGIN }}
           VAR_DISABLE_AUTOLOGIN: ${{ vars.DISABLE_AUTOLOGIN }}
 
@@ -76,14 +103,23 @@ jobs:
           INPUT_NVIDIA_VERSION: ${{ github.event.inputs.NVIDIA_DRIVER_VERSION_OVERRIDE }}
           VAR_NVIDIA_VERSION: ${{ vars.NVIDIA_DRIVER_VERSION_OVERRIDE }}
 
+          INPUT_NVIDIA_MODULE_TYPE: ${{ github.event.inputs.NVIDIA_MODULE_TYPE }}
+          VAR_NVIDIA_MODULE_TYPE: ${{ vars.NVIDIA_MODULE_TYPE }}
+
           INPUT_FIRSTBOOT_ENABLED: ${{ github.event.inputs.FIRSTBOOT_ENABLED }}
           VAR_FIRSTBOOT_ENABLED: ${{ vars.FIRSTBOOT_ENABLED }}
+
+          INPUT_PYXIS_ENABLED: ${{ github.event.inputs.PYXIS_ENABLED }}
+          VAR_PYXIS_ENABLED: ${{ vars.PYXIS_ENABLED }}
+          INPUT_PYXIS_REF: ${{ github.event.inputs.PYXIS_REF }}
+          INPUT_ENROOT_VERSION: ${{ github.event.inputs.ENROOT_VERSION }}
         run: |
           set -e # Exit on any error
-          
+
           echo "--- Debugging Raw Input/Variable Values ---"
-          echo "INPUT_KERNEL_VERSION: '$INPUT_KERNEL_VERSION'"
-          echo "VAR_KERNEL_VERSION:   '$VAR_KERNEL_VERSION'"
+          echo "GITHUB_REF:            '$GITHUB_REF'"
+          echo "INPUT_KERNEL_VERSION:  '$INPUT_KERNEL_VERSION'"
+          echo "VAR_KERNEL_VERSION:    '$VAR_KERNEL_VERSION'"
           echo "INPUT_FIRSTBOOT_ENABLED: '$INPUT_FIRSTBOOT_ENABLED'"
           echo "VAR_FIRSTBOOT_ENABLED:   '$VAR_FIRSTBOOT_ENABLED'"
           echo "-------------------------------------------"
@@ -99,7 +135,7 @@ jobs:
           else
             echo "DISABLE_AUTOLOGIN=false" >> $GITHUB_OUTPUT
           fi
-          
+
           echo "## 2. Normalizing Firstboot Option ##"
           FIRSTBOOT_VAL="1"
           if [ -n "$INPUT_FIRSTBOOT_ENABLED" ]; then FIRSTBOOT_VAL="$INPUT_FIRSTBOOT_ENABLED";
@@ -109,17 +145,15 @@ jobs:
           else
             echo "FIRSTBOOT_ENABLED=false" >> $GITHUB_OUTPUT
           fi
-          
+
           echo -e "\n## 3. Processing Kernel Configuration & Verifying Packages ##"
-          # Normalize Kernel Version Override
           KERNEL_VERSION_OVERRIDE="7.0"
           if [ -n "$INPUT_KERNEL_VERSION" ]; then
             KERNEL_VERSION_OVERRIDE="$INPUT_KERNEL_VERSION"
           elif [ -n "$VAR_KERNEL_VERSION" ]; then
             KERNEL_VERSION_OVERRIDE="$VAR_KERNEL_VERSION"
           fi
-          
-          # Check if kernel installation should be enabled
+
           if [ "$KERNEL_VERSION_OVERRIDE" = "none" ]; then
             echo "🎯 Kernel installation DISABLED (no kernel option selected)"
             echo "KERNEL_INSTALL_ENABLED=false" >> $GITHUB_OUTPUT
@@ -151,12 +185,28 @@ jobs:
           SLURM_VERSION_OVERRIDE="0"
           if [ -n "$INPUT_SLURM_VERSION" ] && [ "$INPUT_SLURM_VERSION" != "0" ]; then SLURM_VERSION_OVERRIDE="$INPUT_SLURM_VERSION";
           elif [ -n "$VAR_SLURM_VERSION" ] && [ "$VAR_SLURM_VERSION" != "0" ]; then SLURM_VERSION_OVERRIDE="$VAR_SLURM_VERSION"; fi
-          
+          # Optional slurm-<A-B-C-D> token on px-* tags pins Slurm to match live slurmctld
+          if [ "$SLURM_VERSION_OVERRIDE" = "0" ]; then
+            case "$GITHUB_REF" in
+              refs/tags/px-*)
+                TAG_SLURM=$(echo "${GITHUB_REF#refs/tags/}" | grep -oE 'slurm-[0-9]+-[0-9]+-[0-9]+-[0-9]+' | head -n1 || true)
+                if [ -n "$TAG_SLURM" ]; then
+                  SLURM_VERSION_OVERRIDE="${TAG_SLURM#slurm-}"
+                  echo "🎯 Slurm version from tag: $SLURM_VERSION_OVERRIDE"
+                fi
+                ;;
+            esac
+          fi
+
           if [ "$SLURM_VERSION_OVERRIDE" != "0" ]; then
             TARGET_SLURM_VERSION="$SLURM_VERSION_OVERRIDE"
           else
-            echo "🔍 No valid override. Detecting latest stable version..."
-            LATEST_TAG=$(curl -s https://api.github.com/repos/SchedMD/slurm/tags | jq -r '.[].name' | grep -E '^slurm-[0-9]+-[0-9]+-[0-9]+-[0-9]+$' | sort -V | tail -n1)
+            echo "🔍 No valid override. Detecting latest stable version via git ls-remote..."
+            LATEST_TAG=$(git ls-remote --tags https://github.com/SchedMD/slurm.git 'slurm-*' \
+              | awk -F/ '{print $NF}' \
+              | grep -E '^slurm-[0-9]+-[0-9]+-[0-9]+-[0-9]+$' \
+              | sort -V \
+              | tail -n1)
             [ -z "$LATEST_TAG" ] && { echo "❌ ERROR: Could not determine latest Slurm tag."; exit 1; }
             TARGET_SLURM_VERSION="${LATEST_TAG#slurm-}"
           fi
@@ -168,30 +218,56 @@ jobs:
 
           echo -e "\n## 5. Processing NVIDIA Configuration ##"
           IS_NVIDIA_ENABLED=false
-          ENABLED_VAL="0"
+          ENABLED_VAL="1"
           if [ -n "$INPUT_NVIDIA_ENABLED" ]; then ENABLED_VAL="$INPUT_NVIDIA_ENABLED";
           elif [ -n "$VAR_NVIDIA_ENABLED" ]; then ENABLED_VAL="$VAR_NVIDIA_ENABLED"; fi
           if [ "$(lower "$ENABLED_VAL")" = "1" ] || [ "$(lower "$ENABLED_VAL")" = "true" ]; then IS_NVIDIA_ENABLED=true; fi
-          
+
+          NVIDIA_MOD_TYPE="proprietary"
+          if [ -n "$INPUT_NVIDIA_MODULE_TYPE" ]; then NVIDIA_MOD_TYPE="$INPUT_NVIDIA_MODULE_TYPE";
+          elif [ -n "$VAR_NVIDIA_MODULE_TYPE" ]; then NVIDIA_MOD_TYPE="$VAR_NVIDIA_MODULE_TYPE"; fi
+          case "$GITHUB_REF" in
+            refs/tags/px-*)
+              TAG_MOD=$(echo "${GITHUB_REF#refs/tags/}" | grep -oE 'mod-(open|proprietary)' | head -n1 || true)
+              if [ -n "$TAG_MOD" ]; then
+                NVIDIA_MOD_TYPE="${TAG_MOD#mod-}"
+                echo "🎯 NVIDIA module type from tag: $NVIDIA_MOD_TYPE"
+              fi
+              ;;
+          esac
+
           # Check if kernel installation is enabled (NVIDIA requires kernel headers)
           KERNEL_INSTALL_ENABLED_VAL="$(grep '^KERNEL_INSTALL_ENABLED=' $GITHUB_OUTPUT | cut -d'=' -f2)"
           if [ "$IS_NVIDIA_ENABLED" = "true" ] && [ "$KERNEL_INSTALL_ENABLED_VAL" != "true" ]; then
             echo "⚠️  WARNING: NVIDIA installation requested but kernel installation is disabled. Disabling NVIDIA installation."
             IS_NVIDIA_ENABLED=false
           fi
-          
+
           NVIDIA_DRIVER_URL="0"
           if [ "$IS_NVIDIA_ENABLED" = "true" ]; then
-            echo "NVIDIA Install is ENABLED."
+            echo "NVIDIA Install is ENABLED (module type: $NVIDIA_MOD_TYPE)."
             NVIDIA_VERSION_OVERRIDE="0"
             if [ -n "$INPUT_NVIDIA_VERSION" ] && [ "$INPUT_NVIDIA_VERSION" != "0" ]; then NVIDIA_VERSION_OVERRIDE="$INPUT_NVIDIA_VERSION";
             elif [ -n "$VAR_NVIDIA_VERSION" ] && [ "$VAR_NVIDIA_VERSION" != "0" ]; then NVIDIA_VERSION_OVERRIDE="$VAR_NVIDIA_VERSION"; fi
+            # px-* tag pushes with nv-<version> (e.g. px-nv-580.196.11 or px-nv-580.196.11-slurm-26-05-4-1)
+            # pin the NVIDIA driver (e.g. 580.x LTS for Pascal GPUs)
+            if [ "$NVIDIA_VERSION_OVERRIDE" = "0" ]; then
+              case "$GITHUB_REF" in
+                refs/tags/px-*)
+                  TAG_NV=$(echo "${GITHUB_REF#refs/tags/}" | grep -oE 'nv-[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1 || true)
+                  if [ -n "$TAG_NV" ]; then
+                    NVIDIA_VERSION_OVERRIDE="${TAG_NV#nv-}"
+                    echo "🎯 NVIDIA version from tag: $NVIDIA_VERSION_OVERRIDE"
+                  fi
+                  ;;
+              esac
+            fi
             ARCH="x86_64"
             echo "Effective NVIDIA_VERSION_OVERRIDE: '$NVIDIA_VERSION_OVERRIDE', Arch: '$ARCH'"
 
             RELEASES_JSON=$(curl -sL "https://docs.nvidia.com/datacenter/tesla/drivers/releases.json")
             [ -z "$RELEASES_JSON" ] && { echo "❌ ERROR: Failed to download NVIDIA release data."; exit 1; }
-            
+
             if [ "$NVIDIA_VERSION_OVERRIDE" != "0" ]; then
               DRIVER_URL=$(echo "$RELEASES_JSON" | jq -r --arg ver "$NVIDIA_VERSION_OVERRIDE" --arg arch "$ARCH" '.[] | .driver_info[] | select(.release_version == $ver) | .runfile_url[$arch]' | head -n1)
             else
@@ -205,19 +281,71 @@ jobs:
             echo "NVIDIA Install is DISABLED."
           fi
 
+          echo -e "\n## 7. Processing Pyxis/Enroot Container Stack ##"
+          IS_PYXIS_ENABLED=false
+          PYXIS_VAL="0"
+          if [ -n "$INPUT_PYXIS_ENABLED" ]; then PYXIS_VAL="$INPUT_PYXIS_ENABLED";
+          elif [ -n "$VAR_PYXIS_ENABLED" ]; then PYXIS_VAL="$VAR_PYXIS_ENABLED"; fi
+          # px-* tag pushes enable the stack without dispatch inputs
+          case "$GITHUB_REF" in refs/tags/px-*) PYXIS_VAL="1";; esac
+          if [ "$(lower "$PYXIS_VAL")" = "1" ] || [ "$(lower "$PYXIS_VAL")" = "true" ]; then IS_PYXIS_ENABLED=true; fi
+
+          PYXIS_REF_RESOLVED=""
+          ENROOT_TAG=""
+          ENROOT_URL="0"
+          if [ "$IS_PYXIS_ENABLED" = "true" ]; then
+            if [ -n "$INPUT_PYXIS_REF" ] && [ "$INPUT_PYXIS_REF" != "0" ]; then
+              PYXIS_REF_RESOLVED="$INPUT_PYXIS_REF"
+              echo "🎯 Using manual pyxis ref: $PYXIS_REF_RESOLVED"
+            else
+              # git smart-HTTP: no API rate limits
+              PYXIS_REF_RESOLVED=$(git ls-remote --tags https://github.com/NVIDIA/pyxis 'v*' \
+                | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)
+              [ -z "$PYXIS_REF_RESOLVED" ] && { echo "❌ ERROR: Could not determine latest pyxis tag."; exit 1; }
+              echo "🔬 Detected latest pyxis release: $PYXIS_REF_RESOLVED"
+            fi
+            if [ -n "$INPUT_ENROOT_VERSION" ] && [ "$INPUT_ENROOT_VERSION" != "0" ]; then
+              ENROOT_TAG="$INPUT_ENROOT_VERSION"
+              echo "🎯 Using manual enroot release: $ENROOT_TAG"
+            else
+              # redirect carries the tag — plain web endpoint, no API rate limits
+              ENROOT_TAG=$(curl -sI https://github.com/NVIDIA/enroot/releases/latest \
+                | tr -d '\r' | grep -i '^location:' | sed -E 's|.*tag/(v[0-9.]+).*|\1|')
+              [ -z "$ENROOT_TAG" ] && { echo "❌ ERROR: Could not determine latest enroot release."; exit 1; }
+              echo "🔬 Detected latest enroot release: $ENROOT_TAG"
+            fi
+            ENROOT_VER=${ENROOT_TAG#v}
+            ENROOT_URL="https://github.com/NVIDIA/enroot/releases/download/$ENROOT_TAG/enroot_${ENROOT_VER}-1_amd64.deb"
+            if ! curl -sfIL -o /dev/null "$ENROOT_URL"; then
+              echo "⚠️ Predicted asset name missed; falling back to API."
+              ENROOT_URL=$(curl -s "https://api.github.com/repos/NVIDIA/enroot/releases/tags/$ENROOT_TAG" \
+                | jq -r '.assets[] | select(.name | test("^enroot_[0-9].*_amd64\\.deb$")) | .browser_download_url' | head -n1)
+            fi
+            [ -z "$ENROOT_URL" ] || [ "$ENROOT_URL" = "null" ] && { echo "❌ ERROR: Could not find enroot amd64.deb asset for $ENROOT_TAG."; exit 1; }
+            echo "✅ Enroot asset: $ENROOT_URL"
+          else
+            echo "Pyxis/Enroot stack is DISABLED."
+          fi
+
           echo -e "\n## 6. Final Build Configuration ##"
           echo "SLURM_VERSION=${TARGET_SLURM_VERSION}" >> $GITHUB_OUTPUT
           echo "NVIDIA_INSTALL_ENABLED=${IS_NVIDIA_ENABLED}" >> $GITHUB_OUTPUT
           echo "NVIDIA_DRIVER_URL=${NVIDIA_DRIVER_URL}" >> $GITHUB_OUTPUT
-          
+          echo "NVIDIA_MODULE_TYPE=${NVIDIA_MOD_TYPE}" >> $GITHUB_OUTPUT
+          echo "PYXIS_ENABLED=${IS_PYXIS_ENABLED}" >> $GITHUB_OUTPUT
+          echo "PYXIS_REF=${PYXIS_REF_RESOLVED}" >> $GITHUB_OUTPUT
+          echo "ENROOT_URL=${ENROOT_URL}" >> $GITHUB_OUTPUT
+          echo "ENROOT_TAG=${ENROOT_TAG}" >> $GITHUB_OUTPUT
+
           echo -e "\n📋 Final Configuration Summary:"
           echo "   SLURM_VERSION: ${TARGET_SLURM_VERSION}"
           echo "   KERNEL_INSTALL_ENABLED: $(grep '^KERNEL_INSTALL_ENABLED=' $GITHUB_OUTPUT | cut -d'=' -f2)"
           echo "   KERNEL_VERSION: $(grep '^KERNEL_VERSION=' $GITHUB_OUTPUT | cut -d'=' -f2)"
-          echo "   NVIDIA_INSTALL_ENABLED: ${IS_NVIDIA_ENABLED}"
+          echo "   NVIDIA_INSTALL_ENABLED: ${IS_NVIDIA_ENABLED} (${NVIDIA_MOD_TYPE})"
+          echo "   PYXIS_ENABLED: ${IS_PYXIS_ENABLED}"
           echo "   DISABLE_AUTOLOGIN: $(grep '^DISABLE_AUTOLOGIN=' $GITHUB_OUTPUT | cut -d'=' -f2)"
           echo "   FIRSTBOOT_ENABLED: $(grep '^FIRSTBOOT_ENABLED=' $GITHUB_OUTPUT | cut -d'=' -f2)"
-          
+
           cat $GITHUB_OUTPUT
 
       - name: 🏷️ Generate Docker Tag Name
@@ -234,26 +362,49 @@ jobs:
 
           # If kernel installation is disabled, skip kernel/NVIDIA parts
           if [ "$KERNEL_INSTALL_ENABLED" = "false" ]; then
-            TAG_NAME="slurm-${SLURM_VER}-no-kernel"
+            TAG_NAME="u26-04-slurm-${SLURM_VER}-no-kernel"
             echo "🔖 Kernel installation disabled; using 'no-kernel' tag."
           else
             KERNEL_VER=$(echo "U26.04-$KERNEL_VER_RAW" | tr '.' '-' | tr '[:upper:]' '[:lower:]')
             TAG_NAME="${KERNEL_VER}-slurm-${SLURM_VER}"
 
             if [ "$NVIDIA_ENABLED" = "true" ]; then
-              # Extract version from URL: NVIDIA-Linux-x86_64-570.148.08.run
+              # Extract version from URL: NVIDIA-Linux-x86_64-580.196.11.run
               NVIDIA_VER=$(basename "$NVIDIA_URL" | grep -oP '[0-9]+\.[0-9]+\.[0-9]+')
               NVIDIA_VER=$(echo "$NVIDIA_VER" | tr '.' '-')  # slugify
               TAG_NAME="${TAG_NAME}-${NVIDIA_VER}"
             fi
           fi
 
+          if [ "${{ steps.config.outputs.PYXIS_ENABLED }}" = "true" ]; then
+            TAG_NAME="${TAG_NAME}-px-er"
+          fi
+
           echo "Generated TAG_NAME: $TAG_NAME"
           echo "TAG_NAME=$TAG_NAME" >> $GITHUB_OUTPUT
-          
+
+      - name: 📥 Stage Pyxis/Enroot Sources
+        run: |
+          set -e
+          mkdir -p pxstage
+          if [ "${{ steps.config.outputs.PYXIS_ENABLED }}" = "true" ]; then
+            echo "📥 Staging pyxis ${{ steps.config.outputs.PYXIS_REF }} and enroot ${{ steps.config.outputs.ENROOT_TAG }}..."
+            git clone --depth 1 --branch "${{ steps.config.outputs.PYXIS_REF }}" \
+              https://github.com/NVIDIA/pyxis ./pxstage/pyxis
+            rm -rf ./pxstage/pyxis/.git
+            curl -sfL -o ./pxstage/enroot.deb "${{ steps.config.outputs.ENROOT_URL }}"
+            # matching enroot source for the patched enroot-switchroot build
+            curl -sfL -o ./pxstage/enroot-src.tar.gz "https://github.com/NVIDIA/enroot/archive/refs/tags/${{ steps.config.outputs.ENROOT_TAG }}.tar.gz"
+            tar -tzf ./pxstage/enroot-src.tar.gz >/dev/null
+            ls -la ./pxstage/pyxis/Makefile ./pxstage/enroot.deb ./pxstage/enroot-src.tar.gz
+          fi
+
       - name: 🐳 Build Docker Image
         run: |
+          set -o pipefail
           docker build \
+            --build-arg PYXIS_ENABLED=${{ steps.config.outputs.PYXIS_ENABLED }} \
+            --build-arg NVIDIA_MODULE_TYPE=${{ steps.config.outputs.NVIDIA_MODULE_TYPE }} \
             --build-arg SLURM_VERSION=${{ steps.config.outputs.SLURM_VERSION }} \
             --build-arg KERNEL_VERSION=${{ steps.config.outputs.KERNEL_VERSION }} \
             --build-arg DISABLE_AUTOLOGIN=${{ steps.config.outputs.DISABLE_AUTOLOGIN }} \
@@ -261,7 +412,10 @@ jobs:
             --build-arg NVIDIA_DRIVER_URL=${{ steps.config.outputs.NVIDIA_DRIVER_URL }} \
             --build-arg FIRSTBOOT_ENABLED=${{ steps.config.outputs.FIRSTBOOT_ENABLED }} \
             --build-arg KERNEL_INSTALL_ENABLED=${{ steps.config.outputs.KERNEL_INSTALL_ENABLED }} \
-            -t ${{ secrets.DOCKER_HUB_REPO }}:${{ steps.taggen.outputs.TAG_NAME }} .
+            -t ${{ secrets.DOCKER_HUB_REPO }}:${{ steps.taggen.outputs.TAG_NAME }} . 2>&1 | tee /tmp/build.log || {
+            echo "::error::docker build failed: $(grep -vE '^ #[0-9]+ \[|^ *[0-9]+ \||^>>>|^ ---$' /tmp/build.log | tail -n12 | tr '\n' ' ' | cut -c1-900)"
+            exit 1
+          }
 
       - name: 🚀 Login to DockerHub
         run: |
@@ -269,4 +423,4 @@ jobs:
 
       - name: 🚀 Push Image to DockerHub
         run: |
-          docker push ${{ secrets.DOCKER_HUB_REPO }}:${{ steps.taggen.outputs.TAG_NAME }}     
+          docker push ${{ secrets.DOCKER_HUB_REPO }}:${{ steps.taggen.outputs.TAG_NAME }}
